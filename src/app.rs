@@ -37897,7 +37897,7 @@ impl Kaleidotron {
                 cmd.env(k.trim(), v.trim());
             }
         }
-        match cmd.spawn() {
+        match spawn_detached(&mut cmd) {
             Ok(_) => {
                 self.status = format!("Opened {} in {}", short_name(path), exec.trim());
             }
@@ -38025,7 +38025,7 @@ impl Kaleidotron {
                 cmd.current_dir(dir);
             }
         }
-        match cmd.spawn() {
+        match spawn_detached(&mut cmd) {
             Ok(_) => self.status = format!("Running {} in DOSBox", short_name(path)),
             Err(e) => self.status = format!("Couldn't launch DOSBox: {e}"),
         }
@@ -38070,7 +38070,7 @@ impl Kaleidotron {
             .arg("-c")
             .arg("c:");
         cmd.current_dir(&root);
-        match cmd.spawn() {
+        match spawn_detached(&mut cmd) {
             Ok(_) => self.status = format!("Opened {} in DOSBox", short_name(dir)),
             Err(e) => self.status = format!("Couldn't launch DOSBox: {e}"),
         }
@@ -63820,4 +63820,15 @@ mod hold_test {
         assert!((118..=138).contains(&merged[2])); // B blended down
         assert_eq!(&merged[12..15], &[255, 255, 255]); // bottom-right untouched
     }
+}
+
+/// Start a program that outlives the call (an "open with" app, DOSBox) and reap it on a
+/// thread when it exits. Dropping the `Child` without `wait()` leaves the finished process
+/// as a `<defunct>` zombie in `ps` until kaleidotron itself quits.
+fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
