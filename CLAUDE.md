@@ -271,7 +271,7 @@ cargo build --release
 cargo check              # fast type-check during edits
 cargo clippy             # lint
 cargo fmt                # format
-cargo test               # 391 tests (381 unit + 10 headless egui_kittest GUI tests; +40 ignored network / real-trash / PSD-dump / real-tasks.json)
+cargo test               # unit + headless egui_kittest GUI tests; uses its own profile (target/test-profile), never yours
 cargo test gui_tests     # just the egui_kittest UI tests; cargo test <name> for one
 ```
 

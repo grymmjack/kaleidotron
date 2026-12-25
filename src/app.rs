@@ -3881,7 +3881,7 @@ impl Kaleidotron {
         let data_dir = cli
             .data_dir
             .clone()
-            .or_else(|| eframe::storage_dir("kaleidotron"))
+            .or_else(|| default_profile_dir())
             .unwrap_or_else(std::env::temp_dir);
         let ratings = crate::ratings::RatingStore::load(&data_dir);
         // View history lives alongside the ratings sidecar + eframe storage.
@@ -6296,6 +6296,8 @@ impl Kaleidotron {
                 }
             }
         }
+        // An empty file has nothing to show (and can't decode), so leave it out.
+        all.retain(|e| e.is_dir || !is_empty_file(&e.path));
         // Resolve ratings: on-disk files read their xattr (with a sidecar fallback);
         // files inside a mount (archive / 16colo.rs pack) — whose disk copy is a
         // disposable temp extraction — resolve from the sidecar by display path.
@@ -6337,6 +6339,14 @@ impl Kaleidotron {
         r
     }
 
+    /// Give files whose thumbnail decode failed another try (they may have been empty or
+    /// half-written), dropping the type label cached for them.
+    fn retry_failed_thumbs(&mut self) {
+        for p in self.thumbs.retry_failed() {
+            self.file_id_cache.remove(&p);
+        }
+    }
+
     /// Poll the current local folder for filesystem changes (new/removed/modified files —
     /// e.g. a PNG we just exported, or an external tool dropping a file) and re-scan when it
     /// changed, **preserving** selection / scroll / mode (selection is `PathBuf`-keyed, so it
@@ -6370,6 +6380,7 @@ impl Kaleidotron {
             self.dir_watch = Some((dir, sig)); // new folder → baseline only, no rescan
         } else if self.dir_watch.as_ref().map(|(_, s)| *s) != Some(sig) {
             self.dir_watch = Some((dir.clone(), sig)); // changed → re-scan in place
+            self.retry_failed_thumbs();
             self.all_entries = self.scan_dir_entries(&dir);
             self.rebuild_view();
             self.want_repaint = true;
@@ -21235,6 +21246,7 @@ impl Kaleidotron {
 
     /// Re-scan the current folder after a file op, without recording history.
     fn refresh(&mut self) {
+        self.retry_failed_thumbs();
         if let Some(f) = self.folder.clone() {
             // F5 on a YouTube search should re-fetch, not restore the cache.
             if self
@@ -22547,7 +22559,16 @@ impl Kaleidotron {
                 egui::DragAndDrop::set_payload(ui.ctx(), i);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
-            if resp.clicked() {
+            // Keep frames coming while the button is held: an idle UI draws none, so egui would
+            // never see a long still press become a drag, and its release would be lost.
+            if resp.is_pointer_button_down_on() {
+                ui.ctx().request_repaint();
+            }
+            // egui calls a press a *drag* once it slips >6px or is held >0.8s, so a slightly
+            // sloppy click used to do nothing at all. Released on its own chip = a click.
+            if resp.clicked()
+                || (resp.drag_stopped_by(egui::PointerButton::Primary) && resp.contains_pointer())
+            {
                 nav = Some(fav.clone());
             }
             resp.context_menu(|ui| {
@@ -32160,7 +32181,7 @@ impl Kaleidotron {
                                             );
                                         } else {
                                             self.thumbs.request(ppath, THUMB_PX);
-                                            self.want_repaint = true;
+                                            self.want_repaint |= !self.thumbs.has_failed(ppath);
                                         }
                                     }
                                 }
@@ -32222,7 +32243,7 @@ impl Kaleidotron {
                                             );
                                         } else {
                                             self.thumbs.request(ppath, THUMB_PX);
-                                            self.want_repaint = true;
+                                            self.want_repaint |= !self.thumbs.has_failed(ppath);
                                         }
                                     }
                                 }
@@ -32288,7 +32309,9 @@ impl Kaleidotron {
                                     crate::format_color::color32(ext),
                                 );
                             }
-                        } else if !self.is_renderable(path) && !self.thumb_tex.contains_key(path) {
+                        } else if !self.thumb_tex.contains_key(path)
+                            && (self.thumbs.has_failed(path) || !self.is_renderable(path))
+                        {
                             // A file we can't decode (surfaced by a mount's "show everything"
                             // listing): a document glyph + a best-effort type id, no thumbnail
                             // request (which would spin forever on an undecodable file).
@@ -33652,7 +33675,7 @@ impl Kaleidotron {
                     } else if !any_remote(&path) && self.is_renderable(&path) {
                         self.thumbs.request(&path, THUMB_PX);
                     }
-                    self.want_repaint = true;
+                    self.want_repaint |= !self.thumbs.has_failed(&path);
                 }
                 // A non-renderable file (a mount's "show everything" data/binary) gets a type-id
                 // label in the thumb cell instead of an endless spinner. Computed here (row-level
@@ -33661,7 +33684,7 @@ impl Kaleidotron {
                     && tex.is_none()
                     && !colo_audio
                     && !any_remote(&path)
-                    && !self.is_renderable(&path))
+                    && (self.thumbs.has_failed(&path) || !self.is_renderable(&path)))
                 .then(|| {
                     self.file_id_cache
                         .entry(path.clone())
@@ -50314,6 +50337,11 @@ fn is_sample_bank(path: &Path) -> bool {
         || crate::xi::is_xi(path)
 }
 
+/// A readable 0-byte file. (A failed stat is NOT "empty" — a broken link still lists.)
+fn is_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
+}
+
 /// Build an `Entry` with its cheap metadata (size, mtime) read up front. The rating
 /// is left 0 here and resolved by the app (`read_rating`), which has the sidecar and
 /// the display-path context a free function lacks.
@@ -56681,6 +56709,27 @@ fn fmt_time(t: SystemTime) -> String {
     }
 }
 
+/// Where settings, ratings, history and caches live when `--data-dir` isn't given.
+#[cfg(not(test))]
+fn default_profile_dir() -> Option<PathBuf> {
+    eframe::storage_dir("kaleidotron")
+}
+
+/// Tests get their own profile under `target/`, emptied once per run. They boot the real app,
+/// which writes settings.json: on the user's profile that reset it to defaults, and the user's
+/// own settings (e.g. the 9px font) leaked into the decode tests.
+#[cfg(test)]
+fn default_profile_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-profile");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the test profile");
+        dir
+    });
+    Some(dir.clone())
+}
+
 /// The user's home directory. `$HOME` on Unix; Windows doesn't set it, so fall back to
 /// `%USERPROFILE%` (then the `%HOMEDRIVE%%HOMEPATH%` pair) there.
 fn home_dir() -> Option<PathBuf> {
@@ -56922,7 +56971,7 @@ fn scan_folder_info(dir: &std::path::Path) -> FolderInfo {
             }
             if p.is_dir() {
                 subdir_paths.push(p);
-            } else if is_image_ext(&p) {
+            } else if is_image_ext(&p) && !is_empty_file(&p) {
                 images += 1;
                 previews.push(p);
             }
@@ -56949,7 +56998,7 @@ fn scan_folder_info(dir: &std::path::Path) -> FolderInfo {
                     }
                     if p.is_dir() {
                         child_dirs.push(p);
-                    } else if is_image_ext(&p) {
+                    } else if is_image_ext(&p) && !is_empty_file(&p) {
                         found.push(p);
                     }
                 }
@@ -57128,7 +57177,7 @@ fn search_walk(
             }
             if p.is_dir() {
                 dirs.push(p);
-            } else if is_image_ext(&p) {
+            } else if is_image_ext(&p) && !is_empty_file(&p) {
                 files.push(p);
             }
         }
@@ -57967,7 +58016,7 @@ fn preset_palette(p: &FxPreset) -> Option<Vec<[u8; 4]>> {
 /// (`app.ron` is a RON `String→String` map; the `pixelfx` value is itself RON). Empty on
 /// any error — the batch still has the bundled Factory set.
 fn load_user_fx_presets() -> Vec<FxPreset> {
-    let Some(path) = eframe::storage_dir("kaleidotron").map(|d| d.join("app.ron")) else {
+    let Some(path) = default_profile_dir().map(|d| d.join("app.ron")) else {
         return Vec::new();
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -57985,7 +58034,7 @@ fn load_user_fx_presets() -> Vec<FxPreset> {
 /// [`load_user_fx_presets`]: the outer map is `String→String`, the `crops` value is itself
 /// RON — a `PathBuf→[f32;4]` map). Empty on any error, so a batch with no crops just runs full.
 fn load_user_crops() -> std::collections::HashMap<PathBuf, [f32; 4]> {
-    let Some(path) = eframe::storage_dir("kaleidotron").map(|d| d.join("app.ron")) else {
+    let Some(path) = default_profile_dir().map(|d| d.join("app.ron")) else {
         return Default::default();
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -60054,10 +60103,11 @@ mod tests {
         let base = std::env::temp_dir().join(format!("pv_scan_{}", std::process::id()));
         let sub = base.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(base.join("a.png"), b"").unwrap();
-        std::fs::write(base.join("b.gif"), b"").unwrap();
-        std::fs::write(base.join("notes.exe"), b"").unwrap(); // genuinely non-viewable
-        std::fs::write(sub.join("c.png"), b"").unwrap(); // image one level down
+        std::fs::write(base.join("a.png"), b"x").unwrap();
+        std::fs::write(base.join("b.gif"), b"x").unwrap();
+        std::fs::write(base.join("notes.exe"), b"x").unwrap(); // genuinely non-viewable
+        std::fs::write(base.join("empty.png"), b"").unwrap(); // 0 bytes: ignored
+        std::fs::write(sub.join("c.png"), b"x").unwrap(); // image one level down
         let info = scan_folder_info(&base);
         assert_eq!(info.images, 2, "non-viewable .exe excluded");
         assert_eq!(info.subdirs, 1);
@@ -60080,10 +60130,11 @@ mod tests {
         let base = std::env::temp_dir().join(format!("pv_search_{}", std::process::id()));
         let sub = base.join("a").join("b");
         std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(base.join("dragon.png"), b"").unwrap();
-        std::fs::write(base.join("castle.gif"), b"").unwrap();
-        std::fs::write(sub.join("dragon-deep.ans"), b"").unwrap(); // 2 levels down
-        std::fs::write(sub.join("notes.txt"), b"").unwrap(); // not an image
+        std::fs::write(base.join("dragon.png"), b"x").unwrap();
+        std::fs::write(base.join("castle.gif"), b"x").unwrap();
+        std::fs::write(sub.join("dragon-deep.ans"), b"x").unwrap(); // 2 levels down
+        std::fs::write(sub.join("dragon-empty.png"), b"").unwrap(); // 0 bytes: ignored
+        std::fs::write(sub.join("notes.txt"), b"x").unwrap(); // not an image
 
         let run = |spec: SearchSpec| {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -60136,7 +60187,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("pv_deep_{}", std::process::id()));
         let deep = base.join("empty").join("alsoempty").join("art");
         std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(deep.join("buried.png"), b"").unwrap();
+        std::fs::write(deep.join("buried.png"), b"x").unwrap();
         let info = scan_folder_info(&base);
         assert_eq!(info.images, 0, "no direct images");
         assert!(
@@ -63116,6 +63167,15 @@ mod gui_tests {
     }
 
     #[test]
+    fn tests_never_use_the_real_profile() {
+        let harness =
+            Harness::builder().build_eframe(|cc| Kaleidotron::new(cc, CliArgs::default()));
+        let dir = &harness.state().data_dir;
+        assert!(dir.ends_with("target/test-profile"), "{}", dir.display());
+        assert_ne!(Some(dir), eframe::storage_dir("kaleidotron").as_ref());
+    }
+
+    #[test]
     fn clicking_a_favorite_navigates_to_it() {
         // Regression: making favorites drag-reorderable once swallowed the click.
         // A favorite button must still navigate on a plain click.
@@ -63129,6 +63189,39 @@ mod gui_tests {
         // default, so there's exactly one such button).
         let label = format!("📁 {}", dir.file_name().unwrap().to_str().unwrap());
         harness.get_by_label(&label).click();
+        harness.run();
+        assert_eq!(harness.state().folder.as_deref(), Some(dir.as_path()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The chips are draggable, so egui reads a press that slips a few points as a drag.
+    /// Released on its own chip, it must still navigate.
+    #[test]
+    fn a_slipped_click_on_a_favorite_still_navigates() {
+        let dir = std::env::temp_dir().join(format!("pv_fav_slip_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut harness =
+            Harness::builder().build_eframe(|cc| Kaleidotron::new(cc, CliArgs::default()));
+        harness.state_mut().favorites.push(dir.clone());
+        harness.run();
+        let label = format!("📁 {}", dir.file_name().unwrap().to_str().unwrap());
+        let from = harness.get_by_label(&label).rect().center();
+        let to = from + egui::vec2(12.0, 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for ev in [
+            egui::Event::PointerMoved(from),
+            button(from, true),
+            egui::Event::PointerMoved(to),
+            button(to, false),
+        ] {
+            harness.event(ev);
+            harness.step();
+        }
         harness.run();
         assert_eq!(harness.state().folder.as_deref(), Some(dir.as_path()));
         std::fs::remove_dir_all(&dir).ok();

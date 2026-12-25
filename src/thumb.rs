@@ -39,15 +39,21 @@ struct Job {
 
 pub struct ThumbBuilder {
     queue: Arc<(Mutex<Vec<Job>>, Condvar)>,
-    results: Receiver<ThumbResult>,
+    /// `Err(path)` = the decode failed (empty / corrupt / unsupported file).
+    results: Receiver<Result<ThumbResult, PathBuf>>,
     requested: HashSet<PathBuf>,
+    /// Requested paths whose decode failed, so the UI can stop showing "loading".
+    failed: HashSet<PathBuf>,
 }
 
 impl ThumbBuilder {
     pub fn new(registry: Arc<Registry>, workers: usize) -> Self {
         let queue: Arc<(Mutex<Vec<Job>>, Condvar)> =
             Arc::new((Mutex::new(Vec::new()), Condvar::new()));
-        let (tx, rx): (Sender<ThumbResult>, Receiver<ThumbResult>) = channel();
+        let (tx, rx): (
+            Sender<Result<ThumbResult, PathBuf>>,
+            Receiver<Result<ThumbResult, PathBuf>>,
+        ) = channel();
 
         for _ in 0..workers.max(1) {
             let queue = Arc::clone(&queue);
@@ -67,7 +73,7 @@ impl ThumbBuilder {
                     let (w, h, rgba) = make_thumb(&img, job.target);
                     let colors = count_colors(&img);
                     let palette = extract_palette(&img);
-                    let _ = tx.send(ThumbResult {
+                    let _ = tx.send(Ok(ThumbResult {
                         path: job.path,
                         width: w,
                         height: h,
@@ -76,7 +82,10 @@ impl ThumbBuilder {
                         src_h: img.height,
                         colors,
                         palette,
-                    });
+                    }));
+                } else {
+                    // Report it: a silently dropped failure left the tile spinning forever.
+                    let _ = tx.send(Err(job.path));
                 }
             });
         }
@@ -85,6 +94,7 @@ impl ThumbBuilder {
             queue,
             results: rx,
             requested: HashSet::new(),
+            failed: HashSet::new(),
         }
     }
 
@@ -100,14 +110,40 @@ impl ThumbBuilder {
         }
     }
 
-    pub fn drain(&self) -> Vec<ThumbResult> {
-        self.results.try_iter().collect()
+    /// Finished thumbnails; failed decodes are recorded for [`Self::has_failed`].
+    pub fn drain(&mut self) -> Vec<ThumbResult> {
+        let mut done = Vec::new();
+        for r in self.results.try_iter() {
+            match r {
+                Ok(t) => done.push(t),
+                Err(p) => {
+                    self.failed.insert(p);
+                }
+            }
+        }
+        done
+    }
+
+    /// Did this path's decode fail? No thumbnail is coming, so don't show a spinner for it.
+    pub fn has_failed(&self, path: &Path) -> bool {
+        self.failed.contains(path)
+    }
+
+    /// Let every failed path be requested again (a file caught half-written may decode now).
+    /// Returns the paths.
+    pub fn retry_failed(&mut self) -> Vec<PathBuf> {
+        let paths: Vec<PathBuf> = self.failed.drain().collect();
+        for p in &paths {
+            self.requested.remove(p);
+        }
+        paths
     }
 
     /// Forget that `path` was requested, so a later `request` re-decodes it (e.g. after its
     /// tile color changed). The caller also drops the cached texture.
     pub fn forget(&mut self, path: &Path) {
         self.requested.remove(path);
+        self.failed.remove(path);
     }
 }
 
@@ -3088,6 +3124,26 @@ pub fn petscii_grid_to_json(grid: &PetsciiGrid) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 0-byte file used to vanish inside the worker, leaving its tile spinning forever.
+    #[test]
+    fn a_failed_decode_is_reported_and_can_be_retried() {
+        let path = std::env::temp_dir().join(format!("kt_empty_{}.txt", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let mut tb = ThumbBuilder::new(Arc::new(Registry::with_builtins()), 1);
+        tb.request(&path, 64);
+        for _ in 0..500 {
+            assert!(tb.drain().is_empty());
+            if tb.has_failed(&path) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(tb.has_failed(&path), "failure never reported");
+        assert_eq!(tb.retry_failed(), vec![path.clone()]);
+        assert!(!tb.has_failed(&path) && !tb.requested.contains(&path));
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn apple_40_and_80_fonts_are_distinct() {
